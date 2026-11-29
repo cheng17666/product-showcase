@@ -1,0 +1,849 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>产品 3D 查看器</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:100%; height:100%; overflow:hidden; background:#18181c; font-family: system-ui, "Microsoft YaHei", "PingFang SC", sans-serif; }
+  canvas { display:block; }
+  #loading { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:18px; color:#bbb; background:#18181c; z-index:20; transition: opacity .6s; }
+  #loading .spinner { width:44px; height:44px; border:3px solid #333; border-top-color:#4da3ff; border-radius:50%; animation:spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg);} }
+  #loading.hidden { opacity:0; pointer-events:none; }
+  #toolbar { position:fixed; top:16px; right:16px; display:flex; flex-direction:column; gap:8px; z-index:10; }
+  .btn { background:rgba(255,255,255,.07); color:#eee; border:1px solid rgba(255,255,255,.14); padding:9px 15px; border-radius:9px; cursor:pointer; font-size:13px; backdrop-filter: blur(8px); transition: background .2s, border-color .2s; user-select:none; }
+  .btn:hover { background:rgba(255,255,255,.15); }
+  .btn.active { background:rgba(77,163,255,.22); border-color:#4da3ff; }
+  .btn.swapped { background:rgba(255,165,60,.22); border-color:#ffa53c; }
+  #hint { position:fixed; bottom:14px; left:50%; transform:translateX(-50%); color:#8a8a93; font-size:12px; z-index:10; pointer-events:none; }
+  #axisCanvas { position:fixed; left:16px; bottom:16px; width:110px; height:110px; z-index:10; pointer-events:none; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "./three/three.module.js",
+    "three/addons/": "./three/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="loading"><div class="spinner"></div><div>正在加载模型与贴图…</div></div>
+<div id="toolbar">
+  <button class="btn active" id="btnRotate">⏸ 暂停旋转</button>
+  <button class="btn" id="btnMoju">🔲 增加模具</button>
+  <button class="btn" id="btnCover">🛡 更换罩壳</button>
+  <button class="btn" id="btnSwap">🔄 更换系统</button>
+  <button class="btn" id="btnShot">📷 截图保存</button>
+  <button class="btn" id="btnReset">↺ 复位视角</button>
+</div>
+<div id="hint">左键旋转 · 滚轮缩放 · 右键平移</div>
+<canvas id="axisCanvas" width="110" height="110"></canvas>
+
+<script type="module">
+import * as THREE from 'three';
+import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+// ---------- 渲染器 ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.appendChild(renderer.domElement);
+
+// ---------- 场景 / 相机 ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x18181c);
+
+const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.01, 500);
+camera.position.set(4, 2.5, 5);
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+// ---------- 灯光 ----------
+scene.add(new THREE.HemisphereLight(0xffffff, 0x38383f, 0.9));
+
+const key = new THREE.DirectionalLight(0xffffff, 2.4);
+key.position.set(5, 7, 4);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+key.shadow.camera.near = 0.5;
+key.shadow.camera.far = 60;
+key.shadow.camera.left = -8;
+key.shadow.camera.right = 8;
+key.shadow.camera.top = 8;
+key.shadow.camera.bottom = -8;
+key.shadow.bias = -0.0002;
+scene.add(key);
+
+const fill = new THREE.DirectionalLight(0xbfd4ff, 0.7);
+fill.position.set(-4, 2, -3);
+scene.add(fill);
+
+const rim = new THREE.DirectionalLight(0xffffff, 0.5);
+rim.position.set(0, -1, -5);
+scene.add(rim);
+
+// ---------- 展示台 ----------
+const ground = new THREE.Mesh(
+  new THREE.CircleGeometry(6, 72),
+  new THREE.MeshStandardMaterial({ color: 0x232329, roughness: 0.85, metalness: 0.1 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.001;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// ---------- 控制器 ----------
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 1.2;
+controls.target.set(0, 0.6, 0);
+controls.minDistance = 0.3;
+controls.maxDistance = 60;
+
+// ---------- 贴图映射 ----------
+const texLoader = new THREE.TextureLoader();
+const fbxLoader = new FBXLoader();
+
+// 材质名 -> 贴图编号 的映射（从 fbx 的材质-贴图连接关系精确提取）
+const materialToTexture = {
+  '1005': '1003',
+  'FBX1048': '1001',
+  'FBX1055': '1014',
+  'FBX1056': '1012',
+  'FBX1057': '1015',
+  'FBX1058': '1016',
+  'FBX1059': '1024',
+  'FBX1060': '1007',
+  'FBX1061': '1031',
+  'FBX1062': '1023',
+  'FBX1063': '1026',
+  'FBX1065': '1025',
+  'FBX1066': '1021',
+  'FBX1067': '1032',
+  'FBX1068': '1002',
+  'FBX1069': '1022',
+  'FBX1070': '1004',
+  'FBX1071': '1013',
+  'FBX1072': '1006',
+  'FBX1073': '1033',
+  'gsc1036': '1034',
+};
+
+function extractId(name) {
+  if (!name) return null;
+  if (materialToTexture[name]) return materialToTexture[name];
+  const m = name.match(/(\d{4})/);
+  return m ? m[1] : null;
+}
+
+function buildPbrMaterial(id, baseColor) {
+  const mat = new THREE.MeshStandardMaterial({
+    color: baseColor || 0xffffff,
+    roughness: 0.5,
+    metalness: 0.5,
+  });
+  mat.name = id;
+  const base = `textures/${id}`;
+  const silent = () => {};
+  texLoader.load(`${base}_BaseColor.webp`, t => {
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 8;
+    mat.map = t; mat.needsUpdate = true;
+    if (id === '1003') origTex1003 = t;
+    if (id === '1002') origTex1002 = t;
+  }, undefined, silent);
+  texLoader.load(`${base}_Normal.webp`, t => {
+    t.anisotropy = 8;
+    mat.normalMap = t; mat.needsUpdate = true;
+  }, undefined, silent);
+  texLoader.load(`${base}_Metallic.webp`, t => {
+    mat.metalnessMap = t;
+    mat.metalness = 1.0;
+    mat.needsUpdate = true;
+  }, undefined, silent);
+  texLoader.load(`${base}_Roughness.webp`, t => {
+    mat.roughnessMap = t;
+    mat.roughness = 1.0;
+    mat.needsUpdate = true;
+  }, undefined, silent);
+  texLoader.load(`${base}_Height.webp`, t => {
+    mat.bumpMap = t;
+    mat.bumpScale = 0.03;
+    mat.needsUpdate = true;
+  }, undefined, silent);
+  return mat;
+}
+
+// 给 pm2 屏幕贴图（材质名 pm2，贴图 pm2_*）
+function applyPm2Material(mesh) {
+  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5, metalness: 0.5 });
+  mat.name = 'pm2';
+  const base = 'textures/pm2';
+  const silent = () => {};
+  texLoader.load(`${base}_BaseColor.webp`, t => {
+    t.colorSpace = THREE.SRGBColorSpace;
+    mat.map = t; mat.needsUpdate = true;
+  }, undefined, silent);
+  texLoader.load(`${base}_Normal.webp`, t => {
+    mat.normalMap = t; mat.needsUpdate = true;
+  }, undefined, silent);
+  texLoader.load(`${base}_Metallic.webp`, t => {
+    mat.metalnessMap = t; mat.metalness = 1.0; mat.needsUpdate = true;
+  }, undefined, silent);
+  texLoader.load(`${base}_Roughness.webp`, t => {
+    mat.roughnessMap = t; mat.roughness = 1.0; mat.needsUpdate = true;
+  }, undefined, silent);
+  texLoader.load(`${base}_Height.webp`, t => {
+    mat.bumpMap = t; mat.bumpScale = 0.03; mat.needsUpdate = true;
+  }, undefined, silent);
+  mesh.material = mat;
+}
+
+// 给 pm3 屏幕贴图（贴图 pm3_BaseColor）
+function applyPm3Material(mesh) {
+  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5, metalness: 0.5 });
+  mat.name = 'pm3';
+  texLoader.load('textures/pm3_BaseColor.webp', t => {
+    t.colorSpace = THREE.SRGBColorSpace;
+    mat.map = t; mat.needsUpdate = true;
+  }, undefined, () => {});
+  mesh.material = mat;
+}
+
+// 给罩子1003 贴图（贴图 zhaozhi3_*）
+function applyZzMaterial(mesh) {
+  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5, metalness: 0.5 });
+  mat.name = 'zhaozhi3';
+  const base = 'textures/zhaozhi3';
+  const silent = () => {};
+  texLoader.load(`${base}_BaseColor.webp`, t => {
+    t.colorSpace = THREE.SRGBColorSpace;
+    mat.map = t; mat.needsUpdate = true;
+  }, undefined, silent);
+  texLoader.load(`${base}_Normal.webp`, t => { mat.normalMap = t; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Metallic.webp`, t => { mat.metalnessMap = t; mat.metalness = 1.0; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Roughness.webp`, t => { mat.roughnessMap = t; mat.roughness = 1.0; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Height.webp`, t => { mat.bumpMap = t; mat.bumpScale = 0.03; mat.needsUpdate = true; }, undefined, silent);
+  mesh.material = mat;
+}
+
+// 给 1.fbx D4 模具贴图（贴图 d4_*）
+function applyD4Material(mesh) {
+  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5, metalness: 0.5 });
+  mat.name = 'd4';
+  const base = 'textures/d4';
+  const silent = () => {};
+  texLoader.load(`${base}_BaseColor.webp`, t => {
+    t.colorSpace = THREE.SRGBColorSpace;
+    mat.map = t; mat.needsUpdate = true;
+  }, undefined, silent);
+  texLoader.load(`${base}_Normal.webp`, t => { mat.normalMap = t; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Metallic.webp`, t => { mat.metalnessMap = t; mat.metalness = 1.0; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Roughness.webp`, t => { mat.roughnessMap = t; mat.roughness = 1.0; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Height.webp`, t => { mat.bumpMap = t; mat.bumpScale = 0.03; mat.needsUpdate = true; }, undefined, silent);
+  mesh.material = mat;
+}
+
+// 给 2.fbx D5 模具贴图（贴图 d5_*）
+function applyD5Material(mesh) {
+  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5, metalness: 0.5 });
+  mat.name = 'd5';
+  const base = 'textures/d5';
+  const silent = () => {};
+  texLoader.load(`${base}_BaseColor.webp`, t => {
+    t.colorSpace = THREE.SRGBColorSpace;
+    mat.map = t; mat.needsUpdate = true;
+  }, undefined, silent);
+  texLoader.load(`${base}_Normal.webp`, t => { mat.normalMap = t; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Metallic.webp`, t => { mat.metalnessMap = t; mat.metalness = 1.0; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Roughness.webp`, t => { mat.roughnessMap = t; mat.roughness = 1.0; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Height.webp`, t => { mat.bumpMap = t; mat.bumpScale = 0.03; mat.needsUpdate = true; }, undefined, silent);
+  mesh.material = mat;
+}
+
+// 给 3.fbx D6 模具贴图（贴图 d6_*）
+function applyD6Material(mesh) {
+  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5, metalness: 0.5 });
+  mat.name = 'd6';
+  const base = 'textures/d6';
+  const silent = () => {};
+  texLoader.load(`${base}_BaseColor.webp`, t => {
+    t.colorSpace = THREE.SRGBColorSpace;
+    mat.map = t; mat.needsUpdate = true;
+  }, undefined, silent);
+  texLoader.load(`${base}_Normal.webp`, t => { mat.normalMap = t; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Metallic.webp`, t => { mat.metalnessMap = t; mat.metalness = 1.0; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Roughness.webp`, t => { mat.roughnessMap = t; mat.roughness = 1.0; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Height.webp`, t => { mat.bumpMap = t; mat.bumpScale = 0.03; mat.needsUpdate = true; }, undefined, silent);
+  mesh.material = mat;
+}
+
+// 给滑轨贴图（贴图 huagui_*）
+function applyHuaguiMaterial(mesh) {
+  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5, metalness: 0.5 });
+  mat.name = 'huagui';
+  const base = 'textures/huagui';
+  const silent = () => {};
+  texLoader.load(`${base}_BaseColor.webp`, t => {
+    t.colorSpace = THREE.SRGBColorSpace;
+    mat.map = t; mat.needsUpdate = true;
+  }, undefined, silent);
+  texLoader.load(`${base}_Normal.webp`, t => { mat.normalMap = t; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Metallic.webp`, t => { mat.metalnessMap = t; mat.metalness = 1.0; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Roughness.webp`, t => { mat.roughnessMap = t; mat.roughness = 1.0; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Height.webp`, t => { mat.bumpMap = t; mat.bumpScale = 0.03; mat.needsUpdate = true; }, undefined, silent);
+  mesh.material = mat;
+}
+
+// 给前挡料1贴图（贴图 q1_*）
+function applyQdMaterial(mesh) {
+  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5, metalness: 0.5 });
+  mat.name = 'q1';
+  const base = 'textures/q1';
+  const silent = () => {};
+  texLoader.load(`${base}_BaseColor.webp`, t => {
+    t.colorSpace = THREE.SRGBColorSpace;
+    mat.map = t; mat.needsUpdate = true;
+  }, undefined, silent);
+  texLoader.load(`${base}_Normal.webp`, t => { mat.normalMap = t; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Metallic.webp`, t => { mat.metalnessMap = t; mat.metalness = 1.0; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Roughness.webp`, t => { mat.roughnessMap = t; mat.roughness = 1.0; mat.needsUpdate = true; }, undefined, silent);
+  texLoader.load(`${base}_Height.webp`, t => { mat.bumpMap = t; mat.bumpScale = 0.03; mat.needsUpdate = true; }, undefined, silent);
+  mesh.material = mat;
+}
+
+// ---------- 状态 ----------
+let model = null;
+let part1013 = null;
+let pm2Model = null;
+let pm3Model = null;
+let usingPm2 = false;
+let screenState = 0;        // 0=原屏幕, 1=pm2, 2=pm3
+let part1001 = null;      // 1001 罩子 mesh
+let zzModel = null;       // 罩子1003.fbx
+let mat1003 = null;       // 贴图 1003 材质
+let mat1002 = null;       // 贴图 1002 材质
+let usingZz = false;
+let origTex1003 = null;   // 原 1003 BaseColor
+let origTex1002 = null;   // 原 1002 BaseColor
+const screenCenter = new THREE.Vector3();
+const screenSize = new THREE.Vector3();
+const coverCenter = new THREE.Vector3();
+let mojuModel = null;      // 1.fbx D4 模具
+let moju2Model = null;     // 2.fbx D5 模具
+let moju3Model = null;     // 3.fbx D6 模具
+let usingMoju = false;
+let mojuState = 0;         // 0=无模具, 1=D4, 2=D5, 3=D6
+let part1003 = null;       // 贴图 1003 部件
+let part1014 = null;       // 贴图 1014 部件
+let origY1003 = 0;
+let origY1014 = 0;
+const centerOffset = new THREE.Vector3();
+const mojuCenter = new THREE.Vector3();
+const mojuSize = new THREE.Vector3();
+let huaguiModel = null;    // 滑轨.fbx
+let qdModel = null;         // 前挡料1.fbx
+let usingHuagui = false;
+let usingQd = false;
+let homeTarget = new THREE.Vector3(0, 0.6, 0);
+let homeCamera = new THREE.Vector3(4, 2.5, 5);
+const homeSize = new THREE.Vector3();
+
+// ---------- 加载 pm2 备用屏幕 ----------
+function loadPm2() {
+  fbxLoader.load('pm2.fbx', pm2 => {
+    pm2Model = pm2;
+    pm2.traverse(o => {
+      if (o.isMesh) {
+        o.castShadow = true;
+        o.receiveShadow = true;
+        applyPm2Material(o);
+      }
+    });
+    // 缩放：按高度匹配 1013 屏幕
+    const b = new THREE.Box3().setFromObject(pm2);
+    const pSize = b.getSize(new THREE.Vector3());
+    const scale = screenSize.y / pSize.y;
+    pm2.scale.setScalar(scale);
+    // 平移到 1013 屏幕中心
+    const b2 = new THREE.Box3().setFromObject(pm2);
+    const c2 = b2.getCenter(new THREE.Vector3());
+    pm2.position.add(screenCenter.clone().sub(c2));
+    // 位置微调（一个身位 = 一个屏幕宽度）
+    const pm2Width = b2.getSize(new THREE.Vector3()).x;
+    pm2.position.x -= pm2Width * 1.65;  // 左移 1.65 个身位
+    pm2.position.y -= pm2Width * 0.03;  // 下降 0.03 个身位
+    pm2.position.z += pm2Width * 0.07;  // 往前 0.07 个身位（0.1 - 0.03 向后）
+    pm2.position.x -= 1.0;  // 再左移 1 个单位
+    pm2.position.x += 0.5;  // 向右回 0.5 个单位
+    pm2.visible = false;
+    scene.add(pm2);
+  });
+}
+
+// ---------- 加载 pm3 备用屏幕 ----------
+function loadPm3() {
+  fbxLoader.load('pm3.fbx', pm3 => {
+    pm3Model = pm3;
+    pm3.traverse(o => {
+      if (o.isMesh) {
+        o.castShadow = true;
+        o.receiveShadow = true;
+        applyPm3Material(o);
+      }
+    });
+    // 缩放匹配 1013 屏幕，中心对齐
+    const b = new THREE.Box3().setFromObject(pm3);
+    const pSize = b.getSize(new THREE.Vector3());
+    const scale = screenSize.y / pSize.y;
+    pm3.scale.setScalar(scale);
+    const b2 = new THREE.Box3().setFromObject(pm3);
+    const c2 = b2.getCenter(new THREE.Vector3());
+    pm3.position.add(screenCenter.clone().sub(c2));
+    pm3.position.x -= 5;  // 沿 X 轴向左移动 5 个单位
+    pm3.position.x -= 0.8;  // 再向左 0.8 个单位
+    pm3.position.x -= 1.3;  // 再向左 1.3 个单位
+    pm3.visible = false;
+    scene.add(pm3);
+  });
+}
+
+// ---------- 加载罩子1003 备用罩壳 ----------
+function loadZz() {
+  fbxLoader.load('zhaozhi1003.fbx', zz => {
+    zzModel = zz;
+    zz.traverse(o => {
+      if (o.isMesh) {
+        o.castShadow = true;
+        o.receiveShadow = true;
+        applyZzMaterial(o);
+      }
+    });
+    // 沿 X 轴拉伸 0.5 个单位（宽度增加 0.5）
+    const b0 = new THREE.Box3().setFromObject(zz);
+    const zzWidth = b0.getSize(new THREE.Vector3()).x;
+    zz.scale.x = (zzWidth + 0.5) / zzWidth;
+    // 中心对齐 1001 罩子位置
+    const b = new THREE.Box3().setFromObject(zz);
+    const c = b.getCenter(new THREE.Vector3());
+    zz.position.add(coverCenter.clone().sub(c));
+    // 位置微调（一个身位 = 原始罩子宽度）
+    zz.position.x -= zzWidth * 0.3;
+    zz.position.x += 5.0;
+    zz.position.x -= 0.3;
+    zz.position.x -= 1.0;
+    zz.position.x += 0.5;
+    zz.position.z += 1.0;  // 沿 Z 轴向前移动 1 个单位
+    zz.visible = false;
+    scene.add(zz);
+  });
+}
+
+// ---------- 加载 1.fbx D4 模具 ----------
+function loadMoju() {
+  fbxLoader.load('moju.fbx', moju => {
+    mojuModel = moju;
+    moju.traverse(o => {
+      if (o.isMesh) {
+        o.castShadow = true;
+        o.receiveShadow = true;
+        applyD4Material(o);
+      }
+    });
+    // 应用主体模型的居中偏移，对齐坐标系
+    moju.position.copy(centerOffset);
+    // 记录模具世界中心和尺寸
+    const mb = new THREE.Box3().setFromObject(moju);
+    mojuCenter.copy(mb.getCenter(new THREE.Vector3()));
+    mojuSize.copy(mb.getSize(new THREE.Vector3()));
+    moju.visible = false;
+    scene.add(moju);
+  });
+}
+
+// ---------- 加载 2.fbx D5 模具 ----------
+function loadMoju2() {
+  fbxLoader.load('moju2.fbx', moju2 => {
+    moju2Model = moju2;
+    moju2.traverse(o => {
+      if (o.isMesh) {
+        o.castShadow = true;
+        o.receiveShadow = true;
+        applyD5Material(o);
+      }
+    });
+    moju2.position.copy(centerOffset);
+    moju2.visible = false;
+    scene.add(moju2);
+  });
+}
+
+// ---------- 加载 3.fbx D6 模具 ----------
+function loadMoju3() {
+  fbxLoader.load('moju3.fbx', moju3 => {
+    moju3Model = moju3;
+    moju3.traverse(o => {
+      if (o.isMesh) {
+        o.castShadow = true;
+        o.receiveShadow = true;
+        applyD6Material(o);
+      }
+    });
+    moju3.position.copy(centerOffset);
+    moju3.visible = false;
+    scene.add(moju3);
+  });
+}
+
+// ---------- 加载滑轨 ----------
+function loadHuagui() {
+  fbxLoader.load('huagui.fbx', huagui => {
+    huaguiModel = huagui;
+    huagui.traverse(o => {
+      if (o.isMesh) {
+        o.castShadow = true;
+        o.receiveShadow = true;
+        applyHuaguiMaterial(o);
+      }
+    });
+    huagui.position.copy(centerOffset);
+    huagui.visible = true;
+    scene.add(huagui);
+  });
+}
+
+// ---------- 加载前挡料1 ----------
+function loadQd() {
+  fbxLoader.load('qiandangliao.fbx', qd => {
+    qdModel = qd;
+    qd.traverse(o => {
+      if (o.isMesh) {
+        o.castShadow = true;
+        o.receiveShadow = true;
+        applyQdMaterial(o);
+      }
+    });
+    qd.position.copy(centerOffset);
+    qd.visible = true;
+    scene.add(qd);
+  });
+}
+
+// ---------- 加载主模型 ----------
+fbxLoader.load('model.fbx', obj => {
+  model = obj;
+  const matCache = new Map();
+
+  model.traverse(o => {
+    if (o.isMesh) {
+      o.castShadow = true;
+      o.receiveShadow = true;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      const newMats = mats.map(m => {
+        const id = extractId(m.name);
+        if (!id) return m;
+        if (id === '1013') part1013 = o;
+        if (id === '1001') part1001 = o;
+        if (id === '1003') part1003 = o;
+        if (id === '1014') part1014 = o;
+        if (!matCache.has(id)) matCache.set(id, buildPbrMaterial(id, m.color));
+        const mat = matCache.get(id);
+        if (id === '1003') mat1003 = mat;
+        if (id === '1002') mat1002 = mat;
+        return mat;
+      });
+      o.material = newMats.length === 1 ? newMats[0] : newMats;
+    }
+  });
+
+  // 居中并落到展示台上
+  const box = new THREE.Box3().setFromObject(model);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  model.position.x -= center.x;
+  model.position.z -= center.z;
+  model.position.y -= box.min.y;
+  scene.add(model);
+  centerOffset.set(-center.x, -box.min.y, -center.z);
+
+  const maxDim = Math.max(size.x, size.y, size.z);
+  const dist = maxDim * 1.7;
+  camera.near = Math.max(maxDim / 200, 0.01);
+  camera.far = maxDim * 40;
+  camera.updateProjectionMatrix();
+  camera.position.set(dist * 0.75, dist * 0.5, dist);
+  controls.target.set(0, size.y / 2, 0);
+  controls.update();
+  homeTarget = controls.target.clone();
+  homeCamera = camera.position.clone();
+  homeSize.copy(size);
+
+  // 记录 1013 屏幕的世界包围盒
+  if (part1013) {
+    const b = new THREE.Box3().setFromObject(part1013);
+    screenCenter.copy(b.getCenter(new THREE.Vector3()));
+    screenSize.copy(b.getSize(new THREE.Vector3()));
+  }
+
+  // 记录 1001 罩子的世界中心
+  if (part1001) {
+    const b = new THREE.Box3().setFromObject(part1001);
+    coverCenter.copy(b.getCenter(new THREE.Vector3()));
+  }
+
+  // 记录 1003 / 1014 部件的原始 Y 位置
+  if (part1003) origY1003 = part1003.position.y;
+  if (part1014) origY1014 = part1014.position.y;
+
+  loadPm2();
+  loadPm3();
+  loadZz();
+  loadMoju();
+  loadMoju2();
+  loadMoju3();
+  loadHuagui();
+  loadQd();
+  document.getElementById('loading').classList.add('hidden');
+}, undefined, err => {
+  console.error(err);
+  document.getElementById('loading').innerHTML = '<div style="color:#f66">模型加载失败，请确认 model.fbx 存在</div>';
+});
+
+// ---------- 聚焦屏幕 ----------
+function focusScreen() {
+  if (screenCenter.lengthSq() === 0) return;
+  controls.target.copy(screenCenter);
+  const d = Math.max(screenSize.x, screenSize.y) * 1.6;
+  const off = new THREE.Vector3(d * 0.55, d * 0.4, d);
+  camera.position.copy(screenCenter).add(off);
+  controls.update();
+}
+
+// ---------- UI 交互 ----------
+const btnRotate = document.getElementById('btnRotate');
+btnRotate.addEventListener('click', () => {
+  controls.autoRotate = !controls.autoRotate;
+  btnRotate.classList.toggle('active', controls.autoRotate);
+  btnRotate.textContent = controls.autoRotate ? '⏸ 暂停旋转' : '▶ 自动旋转';
+});
+
+function focusMojuView() {
+  controls.target.copy(mojuCenter);
+  controls.autoRotate = false;
+  btnRotate.classList.remove('active');
+  btnRotate.textContent = '▶ 自动旋转';
+  const d = Math.max(mojuSize.x, mojuSize.y, mojuSize.z) * 2.2;
+  const yaw = -40 * Math.PI / 180;   // 左斜 40°
+  const pitch = 15 * Math.PI / 180;  // 略俯视
+  camera.position.set(
+    mojuCenter.x + d * Math.cos(pitch) * Math.sin(yaw),
+    mojuCenter.y + d * Math.sin(pitch),
+    mojuCenter.z + d * Math.cos(pitch) * Math.cos(yaw)
+  );
+  controls.update();
+}
+
+const btnMoju = document.getElementById('btnMoju');
+btnMoju.addEventListener('click', () => {
+  if (!mojuModel || !moju2Model || !moju3Model) return;
+  if (mojuState === 0) {
+    // 显示 D4 模具
+    mojuState = 1;
+    mojuModel.visible = true;
+    moju2Model.visible = false;
+    moju3Model.visible = false;
+    btnMoju.textContent = '🔄 替换模型';
+    focusMojuView();
+  } else if (mojuState === 1) {
+    // D4 -> D5
+    mojuState = 2;
+    mojuModel.visible = false;
+    moju2Model.visible = true;
+    moju3Model.visible = false;
+    btnMoju.textContent = '🔄 替换模具2';
+    focusMojuView();
+  } else if (mojuState === 2) {
+    // D5 -> D6，同时 1003/1014 沿 Y 上移 0.58
+    mojuState = 3;
+    moju2Model.visible = false;
+    moju3Model.visible = true;
+    if (part1003) part1003.position.y = origY1003 + 0.58;
+    if (part1014) part1014.position.y = origY1014 + 0.58;
+    btnMoju.textContent = '🔻 隐藏模具';
+    focusMojuView();
+  } else {
+    // 隐藏 D6，复位 1003/1014
+    mojuState = 0;
+    moju3Model.visible = false;
+    if (part1003) part1003.position.y = origY1003;
+    if (part1014) part1014.position.y = origY1014;
+    btnMoju.textContent = '🔲 增加模具';
+  }
+  btnMoju.classList.toggle('swapped', mojuState > 0);
+});
+
+// 预加载更换罩壳时用的贴图
+const huakuaiTex = texLoader.load('textures/huakuai1.webp');
+huakuaiTex.colorSpace = THREE.SRGBColorSpace;
+const baseColor2Tex = texLoader.load('textures/1002_BaseColor2.webp');
+baseColor2Tex.colorSpace = THREE.SRGBColorSpace;
+
+function focusModelFront() {
+  controls.target.copy(homeTarget);
+  controls.autoRotate = false;
+  btnRotate.classList.remove('active');
+  btnRotate.textContent = '▶ 自动旋转';
+  const d = Math.max(homeSize.x, homeSize.y, homeSize.z) * 1.6;
+  const yaw = 45 * Math.PI / 180;    // 右侧斜视 45°
+  const pitch = 15 * Math.PI / 180;  // 略俯视
+  camera.position.set(
+    homeTarget.x + d * Math.cos(pitch) * Math.sin(yaw),
+    homeTarget.y + d * Math.sin(pitch),
+    homeTarget.z + d * Math.cos(pitch) * Math.cos(yaw)
+  );
+  camera.position.y -= 20;  // 视角向下走 20 个单位
+  controls.update();
+}
+
+const btnCover = document.getElementById('btnCover');
+btnCover.addEventListener('click', () => {
+  if (!part1001 || !zzModel) return;
+  usingZz = !usingZz;
+  part1001.visible = !usingZz;
+  zzModel.visible = usingZz;
+  btnCover.classList.toggle('swapped', usingZz);
+  // 按钮文字始终「更换罩壳」
+  btnCover.textContent = '🛡 更换罩壳';
+  // 同时切换 1003 / 1002 的 BaseColor 贴图
+  if (mat1003) {
+    mat1003.map = usingZz ? huakuaiTex : origTex1003;
+    mat1003.needsUpdate = true;
+  }
+  if (mat1002) {
+    mat1002.map = usingZz ? baseColor2Tex : origTex1002;
+    mat1002.needsUpdate = true;
+  }
+  // 视角正面朝向模型整体
+  focusModelFront();
+});
+
+const btnSwap = document.getElementById('btnSwap');
+btnSwap.addEventListener('click', () => {
+  if (!part1013 || !pm2Model || !pm3Model) return;
+  if (screenState === 0) {
+    // 原屏幕 -> pm2
+    screenState = 1;
+    part1013.visible = false;
+    pm2Model.visible = true;
+    pm3Model.visible = false;
+    btnSwap.textContent = '🔄 更换系统2';
+    const b = new THREE.Box3().setFromObject(pm2Model);
+    screenCenter.copy(b.getCenter(new THREE.Vector3()));
+    screenSize.copy(b.getSize(new THREE.Vector3()));
+  } else if (screenState === 1) {
+    // pm2 -> pm3
+    screenState = 2;
+    part1013.visible = false;
+    pm2Model.visible = false;
+    pm3Model.visible = true;
+    btnSwap.textContent = '🔁 换回原屏幕';
+    const b = new THREE.Box3().setFromObject(pm3Model);
+    screenCenter.copy(b.getCenter(new THREE.Vector3()));
+    screenSize.copy(b.getSize(new THREE.Vector3()));
+  } else {
+    // pm3 -> 原屏幕
+    screenState = 0;
+    part1013.visible = true;
+    pm2Model.visible = false;
+    pm3Model.visible = false;
+    btnSwap.textContent = '🔄 更换系统';
+    const b = new THREE.Box3().setFromObject(part1013);
+    screenCenter.copy(b.getCenter(new THREE.Vector3()));
+    screenSize.copy(b.getSize(new THREE.Vector3()));
+  }
+  btnSwap.classList.toggle('swapped', screenState > 0);
+  focusScreen();
+});
+
+document.getElementById('btnShot').addEventListener('click', () => {
+  renderer.render(scene, camera);
+  const a = document.createElement('a');
+  a.href = renderer.domElement.toDataURL('image/png');
+  a.download = '产品截图.png';
+  a.click();
+});
+
+document.getElementById('btnReset').addEventListener('click', () => {
+  camera.position.copy(homeCamera);
+  controls.target.copy(homeTarget);
+  controls.update();
+});
+
+// ---------- 左下角坐标轴 UI（Canvas 2D，标注 XYZ） ----------
+const axisCanvas = document.getElementById('axisCanvas');
+const actx = axisCanvas.getContext('2d');
+const axisSize = 110;
+
+function drawAxisGizmo() {
+  const cx = axisSize / 2, cy = axisSize / 2;
+  actx.clearRect(0, 0, axisSize, axisSize);
+  const invQuat = camera.quaternion.clone().invert();
+  const axes = [
+    { dir: new THREE.Vector3(1, 0, 0), color: '#ff5a5a', label: 'X' },
+    { dir: new THREE.Vector3(0, 1, 0), color: '#5aff5a', label: 'Y' },
+    { dir: new THREE.Vector3(0, 0, 1), color: '#5a9cff', label: 'Z' },
+  ];
+  const len = 36;
+  actx.font = 'bold 14px system-ui, "Microsoft YaHei", sans-serif';
+  actx.textAlign = 'center';
+  actx.textBaseline = 'middle';
+  for (const a of axes) {
+    const v = a.dir.clone().applyQuaternion(invQuat);
+    const ex = cx + v.x * len;
+    const ey = cy - v.y * len;
+    actx.strokeStyle = a.color;
+    actx.lineWidth = 2.5;
+    actx.beginPath();
+    actx.moveTo(cx, cy);
+    actx.lineTo(ex, ey);
+    actx.stroke();
+    actx.fillStyle = a.color;
+    actx.beginPath();
+    actx.arc(ex, ey, 3.5, 0, Math.PI * 2);
+    actx.fill();
+    const lx = cx + v.x * (len + 15);
+    const ly = cy - v.y * (len + 15);
+    actx.fillText(a.label, lx, ly);
+  }
+}
+
+// ---------- 渲染循环 ----------
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+  drawAxisGizmo();
+}
+animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
